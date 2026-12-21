@@ -1293,7 +1293,13 @@ fn postgres_connections_come_back_clean() {
         alter.contains(r#""a": 1,"#) && alter.contains(r#""b": 2"#),
         "{alter}"
     );
+    // A transaction left open, plain or failed, is rolled back and the connection serves again
+    let before = body(get(port, "/in-transaction"));
+    assert!(before.contains(r#""open": false"#), "{before}");
     assert!(get(port, "/taint").starts_with("HTTP/1.1 200"));
+    assert_eq!(body(get(port, "/in-transaction")), before);
+    assert!(get(port, "/taint-failed").starts_with("HTTP/1.1 200"));
+    assert_eq!(body(get(port, "/in-transaction")), before);
     // With only one connection in the pool everything would hang if exit() did not release it
     assert!(get(port, "/exit-tx").starts_with("HTTP/1.1 500"));
     assert!(get(port, "/cancel-tx").contains("cancelled"));

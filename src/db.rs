@@ -269,11 +269,16 @@ async fn connect(url: &str) -> Result<Lease, Failure> {
 /// What DISCARD ALL does, except DEALLOCATE ALL: that would also drop the statements tokio-postgres
 /// prepared once per connection for looking up the app's own types (enums, domains), and the next
 /// new type on this connection would fail with "prepared statement does not exist"; the same goes
-/// for the app's statements in Lease::statements. DISCARD PLANS keeps them and only plans them anew. ROLLBACK first
-/// ends a transaction the request left open; outside one it only warns.
+/// for the app's statements in Lease::statements. DISCARD PLANS keeps them and only plans them anew.
 // ponytail: a statement made with SQL PREPARE stays on the connection; DEALLOCATE by name if apps use them
-const CLEANUP: &str = "ROLLBACK; CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
+const CLEANUP: &str = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
                        SELECT pg_advisory_unlock_all(); DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES";
+
+/// Whether the connection is inside a transaction the request left open: there now() is the start of
+/// the transaction, before this statement; outside one each statement is its own transaction. In a
+/// failed transaction the question itself fails. Asked first, so ROLLBACK runs only where it ends
+/// something; outside a transaction Postgres logs a warning for it.
+const IN_TRANSACTION: &str = "SELECT now() <> statement_timestamp()";
 
 /// Returns the connection, but cleaned first (CLEANUP): what the request left behind (an open
 /// transaction, SET ROLE, set_config for row-level security, temporary tables, advisory locks) is
@@ -291,7 +296,15 @@ fn release(url: &str, lease: Lease) {
         _permit: permit,
     } = lease;
     tokio::task::spawn_local(async move {
-        if client.batch_execute(CLEANUP).await.is_ok() {
+        // The simple protocol: one round trip, nothing prepared
+        let open = match client.simple_query(IN_TRANSACTION).await {
+            Ok(messages) => messages.iter().any(|message| {
+                matches!(message, tokio_postgres::SimpleQueryMessage::Row(row) if row.get(0) == Some("t"))
+            }),
+            Err(_) => true,
+        };
+        let ended = !open || client.batch_execute("ROLLBACK").await.is_ok();
+        if ended && client.batch_execute(CLEANUP).await.is_ok() {
             IDLE.with_borrow_mut(|idle| idle.entry(url).or_default().push((client, statements)));
         }
         drop(permit);

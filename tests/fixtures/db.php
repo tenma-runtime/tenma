@@ -68,6 +68,15 @@ $table = 'tenma_test_' . getmypid();
         // What one request changes on the connection, the next one must not see
         // Session state and a transaction left open; afterwards the connection must be clean
         '/taint' => [$db->execute("SET application_name = 'tenant_a'"), $db->execute('BEGIN'), $db->execute("SET LOCAL application_name = 'in_transaction'")],
+        // A failed transaction left open: the next request on the connection must not get 25P02
+        '/taint-failed' => (function () use ($db) {
+            $db->execute('BEGIN');
+            try {
+                $db->execute('SELECT 1/0');
+            } catch (Throwable) {
+            }
+            return 'failed';
+        })(),
         // exit() in the middle of a transaction: connection and pool slot must be released
         '/exit-tx' => $db->transaction(function (Postgres $tx) {
             $tx->execute('SELECT 1');
@@ -154,6 +163,17 @@ $table = 'tenma_test_' . getmypid();
             return [$before, $after];
         })(),
         '/backend' => $db->first('SELECT pg_backend_pid() AS pid'),
+        // Whether the request runs inside a transaction an earlier one left open
+        '/in-transaction' => (function () use ($db) {
+            // SAVEPOINT works only inside a transaction block
+            try {
+                $db->execute('SAVEPOINT probe');
+                $open = true;
+            } catch (Throwable) {
+                $open = false;
+            }
+            return ['pid' => $db->first('SELECT pg_backend_pid() AS pid')['pid'], 'open' => $open];
+        })(),
         // More digits than a float holds: a string, as PDO returns numeric; the rest stays a number
         // Its own data-modifying WITH, with a parameter, in order, also in a transaction
         '/modifying-with' => [
